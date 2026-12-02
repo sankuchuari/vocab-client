@@ -1,6 +1,6 @@
 mod protocol;
 mod test;
-use crate::test::protocol_test;
+use crate::test::{protocol_test,get_json_test};
 
 fn main() -> std::io::Result<()> {
     protocol_test().expect("protocol test wrong");
