@@ -37,3 +37,10 @@ pub(crate) fn protocol_test() -> std::io::Result<()> {
     println!("业务结束，主动断开长连接");
     Ok(stream.shutdown(Shutdown::Both)?)
 }
+
+pub(crate) fn get_json_test(img_path: &str) -> std::io::Result<()> {
+    let json = vocab_imageprep::process_image_to_json(img_path)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    println!("{}", json);
+    Ok(())
+}
