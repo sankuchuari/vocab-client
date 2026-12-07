@@ -1,7 +1,7 @@
 use std::net::{Shutdown, TcpStream};
 use std::io::{Read, Write};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use crate::protocol::{decode_payload, CmdType, HEADER_SIZE};
 use crate::protocol::encode_frame;
 
@@ -355,4 +355,151 @@ pub(crate) fn get_json_test(img_path: &str) -> std::io::Result<()> {
     }
 
     Ok(())
+}
+
+use crate::vocab_pipeline::submit_vocab_image_path;
+use std::sync::mpsc;
+
+/// 异步推理流水线 + 实时进度回调 + 取消令牌测试入口
+pub(crate) fn pipeline_async_test(img_path: &str) -> std::io::Result<()> {
+    let start = Instant::now();
+    let (done_tx, done_rx) = mpsc::channel();
+
+    // 1. 提交真实图片到异步推理队列（主线程非阻塞）
+    let (task_id, _cancel_token) = submit_vocab_image_path(
+        img_path,
+        move |id, stage, progress| {
+            println!(
+                "[异步进度 #{id}] 阶段: {:?} -> {:.0}% (累计耗时: {:?})",
+                stage,
+                progress * 100.0,
+                start.elapsed()
+            );
+        },
+        move |res| {
+            let _ = done_tx.send(res);
+        },
+    ).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+
+    println!("主线程已提交任务 #{task_id}，等待后台工作线程完成...");
+
+    // 2. 等待后台 Worker 回调返回强类型解析结果
+    let page = done_rx
+        .recv_timeout(Duration::from_secs(30))
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "等待推理结果超时"))?
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+
+    println!(
+        "\n=== 异步识别完成（总耗时 {:?}，OCR 内部耗时 {}ms，双栏模式={}，共 {} 个单词）===",
+        start.elapsed(),
+        page.ocr_elapsed_ms,
+        page.is_two_column,
+        page.items.len()
+    );
+
+    if page.items.is_empty() {
+        println!("该页面没有单词列表");
+    } else {
+        for (idx, item) in page.items.iter().enumerate() {
+            let meanings: Vec<String> = item
+                .entries
+                .iter()
+                .map(|(pos, cn)| match pos {
+                    Some(p) => format!("{p} {cn}"),
+                    None => cn.clone(),
+                })
+                .collect();
+            println!("{}. {} -> {}", idx + 1, item.word, meanings.join(" | "));
+        }
+    }
+
+    // 3. 验证 CancelToken 中途取消机制
+    let (cancel_tx, cancel_rx) = mpsc::channel();
+    let (cancel_id, token) = submit_vocab_image_path(
+        img_path,
+
+        |id, stage, _| println!("[取消测试 #{id}] 阶段: {:?}", stage),
+        move |res| {
+            let _ = cancel_tx.send(res);
+        },
+    )
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+
+    token.cancel();
+    let cancel_res = cancel_rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "取消回调超时"))?;
+
+    assert!(cancel_res.is_err(), "任务 #{cancel_id} 触发取消后应返回 Err");
+    println!("\n取消令牌验证通过：任务 #{cancel_id} 已成功中断");
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod pipeline_unit_tests {
+    use super::*;
+
+    /// 供 `cargo test` 直接运行的无图片单元测试
+    #[test]
+    fn test_mock_two_column_vocab_parsing() {
+        let mock_json = r#"{
+            "elapsed_ms": 42,
+            "full_text": "",
+            "blocks": [
+                {
+                    "text": "abandon /ə'bændən/ vt. 放弃；抛弃",
+                    "confidence": 0.98,
+                    "box_points": [[20.0, 50.0], [380.0, 50.0], [380.0, 80.0], [20.0, 80.0]]
+                },
+                {
+                    "text": "n. 放任，狂热",
+                    "confidence": 0.95,
+                    "box_points": [[25.0, 85.0], [220.0, 85.0], [220.0, 112.0], [25.0, 112.0]]
+                },
+                {
+                    "text": "absorb vt. 吸收；吸引",
+                    "confidence": 0.96,
+                    "box_points": [[20.0, 140.0], [360.0, 140.0], [360.0, 170.0], [20.0, 170.0]]
+                },
+                {
+                    "text": "的注意力",
+                    "confidence": 0.92,
+                    "box_points": [[25.0, 175.0], [180.0, 175.0], [180.0, 200.0], [25.0, 200.0]]
+                },
+                {
+                    "text": "capacity n. 容量；能力",
+                    "confidence": 0.97,
+                    "box_points": [[450.0, 52.0], [780.0, 52.0], [780.0, 82.0], [450.0, 82.0]]
+                },
+                {
+                    "text": "capture vt. 捕获；占领",
+                    "confidence": 0.96,
+                    "box_points": [[450.0, 142.0], [790.0, 142.0], [790.0, 172.0], [450.0, 172.0]]
+                },
+                {
+                    "text": "decline vi./vt. 下降；婉拒",
+                    "confidence": 0.95,
+                    "box_points": [[450.0, 210.0], [795.0, 210.0], [795.0, 240.0], [450.0, 240.0]]
+                },
+                {
+                    "text": "noise_watermark_xyz",
+                    "confidence": 0.30,
+                    "box_points": [[300.0, 300.0], [400.0, 300.0], [400.0, 320.0], [300.0, 320.0]]
+                }
+            ]
+        }"#;
+
+        let res = crate::vocab_pipeline::parse_ocr_json_to_vocab(mock_json)
+            .expect("解析 mock JSON 失败");
+
+        assert!(res.is_two_column, "应自动识别为左右双栏排版");
+        assert_eq!(res.items.len(), 5, "低置信度杂点应被过滤，保留 5 个有效词条");
+        assert_eq!(res.items[0].word, "abandon");
+        assert_eq!(res.items[0].entries.len(), 2);
+        assert_eq!(res.items[1].word, "absorb");
+        assert_eq!(res.items[1].entries[0].1, "吸收；吸引的注意力");
+        assert_eq!(res.items[2].word, "capacity");
+        assert_eq!(res.items[4].word, "decline");
+    }
 }
